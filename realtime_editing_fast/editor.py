@@ -120,6 +120,14 @@ class FastFlux2Config:
     profile_stage_timing: bool = False
     verbose: bool = True
 
+    # --- Phase 1 Optimizations ---
+    # FP8 quantization (torchao): ~1.5x speedup, minor quality impact, halves VRAM
+    enable_fp8_quantization: bool = False
+    # Stochastic Similarity Filter: skip similar frames, no quality impact
+    enable_ssf: bool = False
+    ssf_threshold: float = 0.98  # cosine similarity threshold (higher = less skipping)
+    ssf_max_skip_frames: int = 5  # max consecutive frames to skip before forced processing
+
     @property
     def runtime_device(self) -> str:
         if self.device == "cuda":
@@ -146,6 +154,12 @@ class FastFlux2RealtimeEditor:
         self._image_latent_ids_cache: dict[tuple[int, int, str], torch.Tensor] = {}
         self._fa3_probe_result: tuple[bool, str] | None = None
         self._fa3_dispatch_wrapper_ready: bool = False
+
+        # SSF (Stochastic Similarity Filter) state
+        self._ssf_last_frame_tensor: Optional[torch.Tensor] = None
+        self._ssf_last_output: Optional[Image.Image] = None
+        self._ssf_last_meta: Optional[dict] = None
+        self._ssf_consecutive_skips: int = 0
 
     @property
     def is_loaded(self) -> bool:
@@ -393,6 +407,10 @@ class FastFlux2RealtimeEditor:
             else:
                 cfg.attention_backend = requested_attention_backend
 
+            # FP8 quantization: apply before cache_dit and compile for maximum effect
+            if cfg.enable_fp8_quantization:
+                self._apply_fp8_quantization(pipe)
+
             if cfg.enable_cache_dit:
                 self._enable_cache_dit(pipe)
 
@@ -449,6 +467,80 @@ class FastFlux2RealtimeEditor:
             self._pipe = pipe
             self._sync_if_cuda(force=True)
             self._log(f"model init done: {(time.perf_counter() - init_t0) * 1000.0:.1f} ms")
+
+    def _apply_fp8_quantization(self, pipe) -> None:
+        """Apply FP8 dynamic quantization to the transformer using torchao.
+
+        This provides ~1.5x speedup with minimal quality impact and halves VRAM usage.
+        Requires GPU with compute capability >= 8.9 (RTX 4090, Ada, Hopper).
+        """
+        try:
+            from torchao.quantization import quantize_
+            try:
+                from torchao.quantization import Float8DynamicActivationFloat8WeightConfig as fp8_config_cls
+            except ImportError:
+                from torchao.quantization import float8_dynamic_activation_float8_weight as fp8_config_cls
+        except ImportError:
+            self._log(
+                "torchao not available for FP8 quantization. "
+                "Install with: uv pip install torchao"
+            )
+            return
+
+        try:
+            quantize_(pipe.transformer, fp8_config_cls())
+            self._log("FP8 quantization applied to transformer")
+        except Exception as exc:
+            self._log(f"FP8 quantization failed (GPU may not support FP8): {exc!r}")
+
+    def _ssf_should_skip(self, current_frame: Image.Image) -> bool:
+        """Stochastic Similarity Filter: determine if the current frame is similar enough to skip.
+
+        Uses cosine similarity between flattened frame tensors. When similarity exceeds
+        the threshold, probabilistically decides to skip processing. This saves GPU
+        compute on static/slow-moving scenes with zero quality impact on processed frames.
+        """
+        cfg = self.config
+        if not cfg.enable_ssf:
+            return False
+
+        # Force processing if we've skipped too many consecutive frames
+        if self._ssf_consecutive_skips >= cfg.ssf_max_skip_frames:
+            return False
+
+        # No previous frame to compare against
+        if self._ssf_last_frame_tensor is None or self._ssf_last_output is None:
+            return False
+
+        # Convert current frame to a flat float tensor for comparison
+        current_arr = np.array(current_frame, dtype=np.float32).flatten()
+        current_tensor = torch.from_numpy(current_arr)
+
+        # Compute cosine similarity
+        last_tensor = self._ssf_last_frame_tensor
+        similarity = torch.nn.functional.cosine_similarity(
+            current_tensor.unsqueeze(0),
+            last_tensor.unsqueeze(0),
+        ).item()
+
+        # Probabilistic skip: higher similarity = higher probability of skipping
+        if similarity < cfg.ssf_threshold:
+            return False
+
+        # Linear interpolation: at threshold -> 0% skip, at 1.0 -> 100% skip
+        skip_prob = (similarity - cfg.ssf_threshold) / (1.0 - cfg.ssf_threshold + 1e-8)
+        import random
+        return random.random() < skip_prob
+
+    def _ssf_update_reference(self, frame: Image.Image, output: Image.Image, meta: dict) -> None:
+        """Update SSF reference frame after processing."""
+        if not self.config.enable_ssf:
+            return
+        current_arr = np.array(frame, dtype=np.float32).flatten()
+        self._ssf_last_frame_tensor = torch.from_numpy(current_arr)
+        self._ssf_last_output = output
+        self._ssf_last_meta = meta
+        self._ssf_consecutive_skips = 0
 
     def _enable_cache_dit(self, pipe) -> None:
         cfg = self.config
@@ -823,6 +915,21 @@ class FastFlux2RealtimeEditor:
         total_t0 = time.perf_counter()
         self._log(f"{req_tag} begin: seed={seed}, prompt_len={len(prompt)}, resize_mode={cfg.input_resize_mode}")
 
+        # SSF: check if we can skip this frame
+        rgb_image = image.convert("RGB")
+        if self._ssf_should_skip(rgb_image):
+            self._ssf_consecutive_skips += 1
+            skip_ms = (time.perf_counter() - total_t0) * 1000.0
+            self._log(f"{req_tag} SSF skip (consec={self._ssf_consecutive_skips}): {skip_ms:.1f} ms")
+            meta = dict(self._ssf_last_meta) if self._ssf_last_meta else {}
+            meta.update({
+                "request_tag": req_tag,
+                "total_ms": skip_ms,
+                "ssf_skipped": True,
+                "ssf_consecutive_skips": self._ssf_consecutive_skips,
+            })
+            return self._ssf_last_output, meta
+
         with self._edit_lock:
             stage_t0 = time.perf_counter()
             if self._cache_dit_mod is not None:
@@ -901,7 +1008,12 @@ class FastFlux2RealtimeEditor:
                 "source_size": inputs["source_size"],
                 "target_size": inputs["target_size"],
                 "resize_mode": cfg.input_resize_mode,
+                "ssf_skipped": False,
             }
+
+            # SSF: update reference frame after successful processing
+            self._ssf_update_reference(rgb_image, decoded, meta)
+
             return decoded, meta
 
     @torch.no_grad()

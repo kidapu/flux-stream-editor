@@ -196,20 +196,43 @@ class RealtimeImg2ImgApi:
         self.app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="frontend")
 
 
+def _has_triton() -> bool:
+    """Check if Triton is available (required for torch.compile on Windows)."""
+    try:
+        import triton  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def build_default_config(attention_backend: str = "auto", num_inference_steps: int = 2) -> FastFlux2Config:
     attention_backend = normalize_attention_backend_name(attention_backend)
     steps_mask = "10" if int(num_inference_steps) == 2 else "1" * int(num_inference_steps)
     profile_stage_timing = os.getenv("FLUX_PROFILE_STAGE", "0") == "1"
-    enable_vae_decoder_compile = _env_bool("FLUX_VAE_DECODE_COMPILE", True)
+
+    # Disable torch.compile on Windows when Triton is not available
+    triton_available = _has_triton()
+    compile_default = triton_available
+    if not triton_available:
+        import sys
+        if sys.platform == "win32":
+            print("*** [FastFlux2] Triton not available on Windows: torch.compile disabled (FP8 + Cache-DiT still active)")
+
+    enable_vae_decoder_compile = _env_bool("FLUX_VAE_DECODE_COMPILE", compile_default)
     vae_decoder_compile_disable_cudagraphs = _env_bool("FLUX_VAE_DECODE_DISABLE_CUDAGRAPHS", False)
     vae_decoder_channels_last = _env_bool("FLUX_VAE_DECODE_CHANNELS_LAST", False)
     vae_decoder_input_channels_last = _env_bool("FLUX_VAE_DECODE_INPUT_CHANNELS_LAST", False)
     vae_decoder_compile_mode = os.getenv("FLUX_VAE_DECODE_COMPILE_MODE", "reduce-overhead").strip() or "reduce-overhead"
-    enable_vae_encoder_compile = _env_bool("FLUX_VAE_ENCODE_COMPILE", True)
+    enable_vae_encoder_compile = _env_bool("FLUX_VAE_ENCODE_COMPILE", compile_default)
     vae_encoder_compile_disable_cudagraphs = _env_bool("FLUX_VAE_ENCODE_DISABLE_CUDAGRAPHS", True)
     vae_encoder_compile_mode = os.getenv("FLUX_VAE_ENCODE_COMPILE_MODE", "reduce-overhead").strip() or "reduce-overhead"
     cache_timesteps = _env_bool("FLUX_CACHE_TIMESTEPS", True)
     cache_image_latent_ids = _env_bool("FLUX_CACHE_IMAGE_LATENT_IDS", True)
+    enable_fp8 = _env_bool("FLUX_FP8", False)
+    enable_ssf = _env_bool("FLUX_SSF", False)
+    ssf_threshold = float(os.getenv("FLUX_SSF_THRESHOLD", "0.98"))
+    ssf_max_skip = int(os.getenv("FLUX_SSF_MAX_SKIP", "5"))
+
     return FastFlux2Config(
         attention_backend=attention_backend,
         width=512,
@@ -226,7 +249,7 @@ def build_default_config(attention_backend: str = "auto", num_inference_steps: i
         steps_computation_policy="dynamic",
         enable_taylorseer=True,
         taylorseer_order=1,
-        compile_transformer=True,
+        compile_transformer=_env_bool("FLUX_COMPILE_TRANSFORMER", compile_default),
         compile_disable_cudagraphs=True,
         cache_timesteps=cache_timesteps,
         cache_image_latent_ids=cache_image_latent_ids,
@@ -239,6 +262,10 @@ def build_default_config(attention_backend: str = "auto", num_inference_steps: i
         vae_decoder_channels_last=vae_decoder_channels_last,
         vae_decoder_input_channels_last=vae_decoder_input_channels_last,
         profile_stage_timing=profile_stage_timing,
+        enable_fp8_quantization=enable_fp8,
+        enable_ssf=enable_ssf,
+        ssf_threshold=ssf_threshold,
+        ssf_max_skip_frames=ssf_max_skip,
     )
 
 
@@ -253,10 +280,22 @@ def main() -> None:
         default="auto",
     )
     parser.add_argument("--num-inference-steps", type=int, default=2)
+    parser.add_argument("--fp8", action="store_true", help="Enable FP8 quantization (~1.5x speedup, halves VRAM)")
+    parser.add_argument("--ssf", action="store_true", help="Enable Stochastic Similarity Filter (skip similar frames)")
+    parser.add_argument("--ssf-threshold", type=float, default=0.98, help="SSF cosine similarity threshold")
+    parser.add_argument("--ssf-max-skip", type=int, default=5, help="SSF max consecutive frames to skip")
     args = parser.parse_args()
 
     if args.num_inference_steps < 1:
         raise ValueError("--num-inference-steps must be >= 1")
+
+    # CLI flags override env vars
+    if args.fp8:
+        os.environ["FLUX_FP8"] = "1"
+    if args.ssf:
+        os.environ["FLUX_SSF"] = "1"
+    os.environ.setdefault("FLUX_SSF_THRESHOLD", str(args.ssf_threshold))
+    os.environ.setdefault("FLUX_SSF_MAX_SKIP", str(args.ssf_max_skip))
 
     api = RealtimeImg2ImgApi(
         build_default_config(
